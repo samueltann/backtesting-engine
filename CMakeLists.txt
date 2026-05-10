@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(backtest_core
+    src/bar_stream.cpp
     src/csv_loader.cpp
     src/engine.cpp
     src/event_queue.cpp
@@ -41,4 +42,3 @@ add_executable(backtest_tests
 target_link_libraries(backtest_tests PRIVATE backtest_core)
 
 add_test(NAME backtest_tests COMMAND backtest_tests)
-

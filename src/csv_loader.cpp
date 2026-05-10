@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace backtest {
 
@@ -84,10 +86,29 @@ std::string field_at(const std::vector<std::string>& fields, std::size_t index)
 
 } // namespace
 
-std::vector<Bar> read_ohlcv_csv(std::istream& input, const std::string& default_symbol)
+CsvBarStream::CsvBarStream(std::istream& input, std::string default_symbol)
+    : input_(&input)
+    , default_symbol_(std::move(default_symbol))
+{
+    parse_header();
+}
+
+CsvBarStream::CsvBarStream(const std::filesystem::path& path, std::string default_symbol)
+    : owned_input_(path)
+    , input_(&owned_input_)
+    , default_symbol_(std::move(default_symbol))
+{
+    if (!owned_input_) {
+        throw std::runtime_error("failed to open CSV file: " + path.string());
+    }
+
+    parse_header();
+}
+
+void CsvBarStream::parse_header()
 {
     std::string header_line;
-    if (!std::getline(input, header_line)) {
+    if (!std::getline(*input_, header_line)) {
         throw std::runtime_error("CSV input is empty");
     }
 
@@ -97,60 +118,80 @@ std::vector<Bar> read_ohlcv_csv(std::istream& input, const std::string& default_
         columns[lowercase(headers[i])] = i;
     }
 
-    const std::size_t timestamp_col = required_column(columns, "timestamp");
-    const std::size_t open_col = required_column(columns, "open");
-    const std::size_t high_col = required_column(columns, "high");
-    const std::size_t low_col = required_column(columns, "low");
-    const std::size_t close_col = required_column(columns, "close");
-    const std::size_t volume_col = required_column(columns, "volume");
+    timestamp_col_ = required_column(columns, "timestamp");
+    open_col_ = required_column(columns, "open");
+    high_col_ = required_column(columns, "high");
+    low_col_ = required_column(columns, "low");
+    close_col_ = required_column(columns, "close");
+    volume_col_ = required_column(columns, "volume");
+
     const auto symbol_col = columns.find("symbol");
+    if (symbol_col != columns.end()) {
+        symbol_col_ = symbol_col->second;
+    }
 
-    std::vector<Bar> bars;
+    line_number_ = 1;
+}
+
+std::optional<Bar> CsvBarStream::next()
+{
     std::string line;
-    std::size_t line_number = 1;
-
-    while (std::getline(input, line)) {
-        ++line_number;
+    while (std::getline(*input_, line)) {
+        ++line_number_;
         if (trim(line).empty()) {
             continue;
         }
 
         const std::vector<std::string> fields = split_csv_line(line);
         Bar bar;
-        bar.symbol = symbol_col == columns.end()
-            ? default_symbol
-            : field_at(fields, symbol_col->second);
+        bar.symbol = symbol_col_.has_value()
+            ? field_at(fields, *symbol_col_)
+            : default_symbol_;
         if (bar.symbol.empty()) {
-            bar.symbol = default_symbol;
+            bar.symbol = default_symbol_;
         }
-        bar.timestamp = field_at(fields, timestamp_col);
+        bar.timestamp = field_at(fields, timestamp_col_);
         if (bar.timestamp.empty()) {
-            throw std::runtime_error("missing timestamp on line " + std::to_string(line_number));
+            throw std::runtime_error("missing timestamp on line " + std::to_string(line_number_));
         }
-        bar.open = parse_double(field_at(fields, open_col), line_number, "open");
-        bar.high = parse_double(field_at(fields, high_col), line_number, "high");
-        bar.low = parse_double(field_at(fields, low_col), line_number, "low");
-        bar.close = parse_double(field_at(fields, close_col), line_number, "close");
-        bar.volume = parse_double(field_at(fields, volume_col), line_number, "volume");
-        bars.push_back(std::move(bar));
+        if (has_last_timestamp_ && bar.timestamp < last_timestamp_) {
+            throw std::runtime_error(
+                "CSV timestamps must be sorted ascending; line " + std::to_string(line_number_)
+                + " timestamp '" + bar.timestamp + "' is before '" + last_timestamp_ + "'");
+        }
+
+        bar.open = parse_double(field_at(fields, open_col_), line_number_, "open");
+        bar.high = parse_double(field_at(fields, high_col_), line_number_, "high");
+        bar.low = parse_double(field_at(fields, low_col_), line_number_, "low");
+        bar.close = parse_double(field_at(fields, close_col_), line_number_, "close");
+        bar.volume = parse_double(field_at(fields, volume_col_), line_number_, "volume");
+
+        last_timestamp_ = bar.timestamp;
+        has_last_timestamp_ = true;
+        return bar;
     }
 
-    std::stable_sort(bars.begin(), bars.end(), [](const Bar& lhs, const Bar& rhs) {
-        return lhs.timestamp < rhs.timestamp;
-    });
+    return std::nullopt;
+}
 
+std::vector<Bar> read_ohlcv_csv(std::istream& input, const std::string& default_symbol)
+{
+    CsvBarStream stream(input, default_symbol);
+    std::vector<Bar> bars;
+    while (std::optional<Bar> bar = stream.next()) {
+        bars.push_back(std::move(*bar));
+    }
     return bars;
 }
 
 std::vector<Bar> load_ohlcv_csv(const std::filesystem::path& path, const std::string& default_symbol)
 {
-    std::ifstream input(path);
-    if (!input) {
-        throw std::runtime_error("failed to open CSV file: " + path.string());
+    CsvBarStream stream(path, default_symbol);
+    std::vector<Bar> bars;
+    while (std::optional<Bar> bar = stream.next()) {
+        bars.push_back(std::move(*bar));
     }
-
-    return read_ohlcv_csv(input, default_symbol);
+    return bars;
 }
 
 } // namespace backtest
-

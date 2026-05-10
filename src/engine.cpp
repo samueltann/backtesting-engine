@@ -3,30 +3,75 @@
 #include "backtest/event_queue.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <variant>
 
 namespace backtest {
 
 namespace {
 
-double compute_max_drawdown(const std::vector<EquityPoint>& equity_curve)
-{
-    double peak = 0.0;
-    double max_drawdown = 0.0;
-
-    for (const EquityPoint& point : equity_curve) {
-        peak = std::max(peak, point.equity);
-        if (peak <= 0.0) {
-            continue;
-        }
-        const double drawdown = (peak - point.equity) / peak;
-        max_drawdown = std::max(max_drawdown, drawdown);
+class TimestampBatcher {
+public:
+    explicit TimestampBatcher(BarStream& stream)
+        : stream_(stream)
+    {
     }
 
-    return max_drawdown;
-}
+    std::optional<std::vector<Bar>> next_batch()
+    {
+        std::optional<Bar> first = take_next_bar();
+        if (!first.has_value()) {
+            return std::nullopt;
+        }
+
+        const Timestamp timestamp = first->timestamp;
+        if (has_last_timestamp_ && timestamp < last_timestamp_) {
+            throw std::runtime_error(
+                "bar stream timestamps must be sorted ascending; timestamp '" + timestamp
+                + "' is before '" + last_timestamp_ + "'");
+        }
+
+        std::vector<Bar> batch;
+        batch.push_back(std::move(*first));
+
+        while (std::optional<Bar> bar = stream_.next()) {
+            if (bar->timestamp < timestamp) {
+                throw std::runtime_error(
+                    "bar stream timestamps must be sorted ascending; timestamp '" + bar->timestamp
+                    + "' is before '" + timestamp + "'");
+            }
+            if (bar->timestamp != timestamp) {
+                buffered_bar_ = std::move(*bar);
+                break;
+            }
+            batch.push_back(std::move(*bar));
+        }
+
+        last_timestamp_ = timestamp;
+        has_last_timestamp_ = true;
+        return batch;
+    }
+
+private:
+    std::optional<Bar> take_next_bar()
+    {
+        if (buffered_bar_.has_value()) {
+            std::optional<Bar> bar = std::move(buffered_bar_);
+            buffered_bar_.reset();
+            return bar;
+        }
+
+        return stream_.next();
+    }
+
+    BarStream& stream_;
+    std::optional<Bar> buffered_bar_;
+    Timestamp last_timestamp_;
+    bool has_last_timestamp_ = false;
+};
 
 } // namespace
 
@@ -38,26 +83,40 @@ BacktestEngine::BacktestEngine(EngineConfig config)
     }
 }
 
-BacktestResult BacktestEngine::run(const std::vector<Bar>& bars, Strategy& strategy)
+BacktestResult BacktestEngine::run(BarStream& stream, Strategy& strategy)
 {
     Portfolio portfolio(config_.starting_cash);
     ExecutionSimulator execution(config_.execution);
     EventQueue event_queue;
     OrderId next_order_id = 1;
+    TimestampBatcher batcher(stream);
 
     BacktestResult result;
     result.starting_cash = config_.starting_cash;
 
-    for (const Bar& bar : bars) {
-        ExecutionBatch batch = execution.execute_pending_at_open(bar, portfolio);
-        result.rejected_order_count += batch.rejected_orders.size();
+    bool has_equity_peak = false;
+    double equity_peak = 0.0;
 
-        for (Fill& fill : batch.fills) {
-            event_queue.push(fill.timestamp, FillEvent{std::move(fill)});
+    auto observe_equity = [&](const Timestamp& timestamp) {
+        const double equity = portfolio.equity();
+        if (!has_equity_peak) {
+            equity_peak = equity;
+            has_equity_peak = true;
+        } else {
+            equity_peak = std::max(equity_peak, equity);
         }
 
-        event_queue.push(bar.timestamp, MarketEvent{bar});
+        if (equity_peak > 0.0) {
+            result.max_drawdown = std::max(result.max_drawdown, (equity_peak - equity) / equity_peak);
+        }
 
+        if (config_.result.record_equity_curve) {
+            result.equity_curve.push_back(EquityPoint{timestamp, equity});
+        }
+        result.final_equity = equity;
+    };
+
+    auto drain_events = [&]() {
         while (!event_queue.empty()) {
             Event event = event_queue.pop();
 
@@ -66,10 +125,11 @@ BacktestResult BacktestEngine::run(const std::vector<Bar>& bars, Strategy& strat
 
                 if constexpr (std::is_same_v<Payload, FillEvent>) {
                     portfolio.apply_fill(payload.fill);
-                    result.fills.push_back(payload.fill);
+                    if (config_.result.record_fills) {
+                        result.fills.push_back(payload.fill);
+                    }
                     result.trade_count += 1;
                 } else if constexpr (std::is_same_v<Payload, MarketEvent>) {
-                    portfolio.mark_to_market(payload.bar.symbol, payload.bar.close);
                     StrategyContext context(
                         portfolio,
                         event_queue,
@@ -81,19 +141,47 @@ BacktestResult BacktestEngine::run(const std::vector<Bar>& bars, Strategy& strat
                 }
             }, event.payload);
         }
+    };
 
-        result.equity_curve.push_back(EquityPoint{bar.timestamp, portfolio.equity()});
+    while (std::optional<std::vector<Bar>> batch = batcher.next_batch()) {
+        const Timestamp current_timestamp = batch->front().timestamp;
+        ExecutionBatch execution_batch = execution.execute_pending_at_open(
+            *batch,
+            current_timestamp,
+            portfolio);
+        result.rejected_order_count += execution_batch.rejected_orders.size();
+
+        for (Fill& fill : execution_batch.fills) {
+            event_queue.push(fill.timestamp, FillEvent{std::move(fill)});
+        }
+        drain_events();
+
+        for (const Bar& bar : *batch) {
+            portfolio.mark_to_market(bar.symbol, bar.close);
+        }
+
+        for (const Bar& bar : *batch) {
+            event_queue.push(current_timestamp, MarketEvent{bar});
+        }
+        drain_events();
+
+        observe_equity(current_timestamp);
     }
 
     result.pending_order_count = execution.pending_order_count();
-    result.final_equity = result.equity_curve.empty()
-        ? portfolio.equity()
-        : result.equity_curve.back().equity;
+    if (!has_equity_peak) {
+        result.final_equity = portfolio.equity();
+    }
     result.total_return = result.starting_cash == 0.0
         ? 0.0
         : (result.final_equity - result.starting_cash) / result.starting_cash;
-    result.max_drawdown = compute_max_drawdown(result.equity_curve);
     return result;
+}
+
+BacktestResult BacktestEngine::run(const std::vector<Bar>& bars, Strategy& strategy)
+{
+    VectorBarStream stream(bars);
+    return run(stream, strategy);
 }
 
 } // namespace backtest

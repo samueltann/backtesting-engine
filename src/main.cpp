@@ -42,19 +42,15 @@ int main(int argc, char** argv)
         const double starting_cash = argc >= 3 ? parse_double_arg(argv[2], "starting_cash") : 100000.0;
         const double quantity = argc >= 4 ? parse_double_arg(argv[3], "quantity") : 10.0;
 
-        std::vector<backtest::Bar> bars = backtest::load_ohlcv_csv(csv_path, "TEST");
-        if (bars.empty()) {
-            throw std::runtime_error("CSV contained no bars");
-        }
-
         backtest::EngineConfig config;
         config.starting_cash = starting_cash;
         config.execution.commission_per_trade = 1.0;
         config.execution.slippage_bps = 0.0;
 
+        backtest::CsvBarStream stream(csv_path, "TEST");
         backtest::BuyAndHoldStrategy strategy(quantity);
         backtest::BacktestEngine engine(config);
-        const backtest::BacktestResult result = engine.run(bars, strategy);
+        const backtest::BacktestResult result = engine.run(stream, strategy);
 
         std::cout << std::fixed << std::setprecision(2);
         std::cout << "Starting cash: " << result.starting_cash << '\n';

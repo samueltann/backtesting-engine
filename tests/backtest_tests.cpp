@@ -49,18 +49,52 @@ private:
     int bar_count_ = 0;
 };
 
-void test_csv_loader_sorts_and_uses_default_symbol()
+class CrossSymbolStrategy final : public backtest::Strategy {
+public:
+    void on_bar(const backtest::Bar& bar, backtest::StrategyContext& context) override
+    {
+        if (!submitted_ && bar.symbol == "AAA" && bar.timestamp == "2024-01-01") {
+            context.submit_order("BBB", backtest::OrderSide::Buy, 1.0);
+            submitted_ = true;
+        }
+    }
+
+private:
+    bool submitted_ = false;
+};
+
+void test_csv_loader_streams_sorted_rows_and_uses_default_symbol()
 {
     std::istringstream input(
         "timestamp,open,high,low,close,volume\n"
-        "2024-01-03,12,13,11,12.5,1000\n"
-        "2024-01-01,10,11,9,10.5,800\n");
+        "2024-01-01,10,11,9,10.5,800\n"
+        "2024-01-03,12,13,11,12.5,1000\n");
 
     const std::vector<backtest::Bar> bars = backtest::read_ohlcv_csv(input, "ABC");
     require(bars.size() == 2, "expected two parsed bars");
-    require(bars[0].timestamp == "2024-01-01", "expected bars sorted by timestamp");
+    require(bars[0].timestamp == "2024-01-01", "expected first sorted timestamp");
     require(bars[0].symbol == "ABC", "expected default symbol");
     require_near(bars[1].close, 12.5, 1e-9, "expected close value");
+}
+
+void test_csv_stream_rejects_unsorted_timestamps()
+{
+    std::istringstream input(
+        "timestamp,open,high,low,close,volume\n"
+        "2024-01-02,10,10,10,10,1000\n"
+        "2024-01-01,11,11,11,11,1000\n");
+
+    backtest::CsvBarStream stream(input, "ABC");
+    require(stream.next().has_value(), "expected first row to parse");
+
+    bool rejected = false;
+    try {
+        (void)stream.next();
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+
+    require(rejected, "expected unsorted timestamp rejection");
 }
 
 void test_event_queue_orders_by_timestamp_priority_and_sequence()
@@ -119,15 +153,60 @@ void test_engine_rejects_insufficient_cash()
     require_near(result.final_equity, 100.0, 1e-9, "expected unchanged equity");
 }
 
+void test_same_timestamp_cross_symbol_order_cannot_fill_until_later_timestamp()
+{
+    const std::vector<backtest::Bar> bars = {
+        {.symbol = "AAA", .timestamp = "2024-01-01", .open = 10.0, .high = 10.0, .low = 10.0, .close = 10.0, .volume = 1000.0},
+        {.symbol = "BBB", .timestamp = "2024-01-01", .open = 100.0, .high = 100.0, .low = 100.0, .close = 100.0, .volume = 1000.0},
+        {.symbol = "BBB", .timestamp = "2024-01-02", .open = 110.0, .high = 110.0, .low = 110.0, .close = 110.0, .volume = 1000.0},
+    };
+
+    backtest::EngineConfig config;
+    config.starting_cash = 1000.0;
+    config.result.record_fills = true;
+    config.result.record_equity_curve = true;
+
+    CrossSymbolStrategy strategy;
+    backtest::BacktestEngine engine(config);
+    const backtest::BacktestResult result = engine.run(bars, strategy);
+
+    require(result.trade_count == 1, "expected one delayed fill");
+    require(result.fills.size() == 1, "expected recorded fill");
+    require(result.fills[0].timestamp == "2024-01-02", "expected fill at later timestamp");
+    require_near(result.fills[0].price, 110.0, 1e-9, "expected fill at later open");
+    require_near(result.final_equity, 1000.0, 1e-9, "expected no look-ahead profit");
+    require(result.equity_curve.size() == 2, "expected one equity point per timestamp batch");
+}
+
+void test_result_detail_recording_is_optional()
+{
+    const std::vector<backtest::Bar> bars = {
+        {.symbol = "ABC", .timestamp = "2024-01-01", .open = 10.0, .high = 10.0, .low = 10.0, .close = 10.0, .volume = 1000.0},
+        {.symbol = "ABC", .timestamp = "2024-01-02", .open = 11.0, .high = 12.0, .low = 11.0, .close = 12.0, .volume = 1000.0},
+    };
+
+    backtest::BuyAndHoldStrategy strategy(1.0);
+    backtest::BacktestEngine engine(backtest::EngineConfig{.starting_cash = 1000.0});
+    const backtest::BacktestResult result = engine.run(bars, strategy);
+
+    require(result.trade_count == 1, "expected trade count to be tracked");
+    require(result.fills.empty(), "expected fills not recorded by default");
+    require(result.equity_curve.empty(), "expected equity curve not recorded by default");
+    require_near(result.final_equity, 1001.0, 1e-9, "expected online final equity");
+}
+
 } // namespace
 
 int main()
 {
     try {
-        test_csv_loader_sorts_and_uses_default_symbol();
+        test_csv_loader_streams_sorted_rows_and_uses_default_symbol();
+        test_csv_stream_rejects_unsorted_timestamps();
         test_event_queue_orders_by_timestamp_priority_and_sequence();
         test_engine_runs_buy_then_sell_flow();
         test_engine_rejects_insufficient_cash();
+        test_same_timestamp_cross_symbol_order_cannot_fill_until_later_timestamp();
+        test_result_detail_recording_is_optional();
         std::cout << "All tests passed (" << tests_run << " assertions)\n";
         return 0;
     } catch (const std::exception& error) {

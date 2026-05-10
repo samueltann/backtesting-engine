@@ -47,6 +47,11 @@ struct EquityPoint {
     double equity = 0.0;
 };
 
+struct ResultConfig {
+    bool record_fills = false;
+    bool record_equity_curve = false;
+};
+
 struct BacktestResult {
     double starting_cash = 0.0;
     double final_equity = 0.0;
@@ -60,4 +65,3 @@ struct BacktestResult {
 };
 
 } // namespace backtest
-

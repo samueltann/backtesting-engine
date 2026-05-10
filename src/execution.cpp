@@ -15,19 +15,33 @@ void ExecutionSimulator::submit_order(Order order)
     pending_orders_.push_back(std::move(order));
 }
 
-ExecutionBatch ExecutionSimulator::execute_pending_at_open(const Bar& bar, const Portfolio& portfolio)
+ExecutionBatch ExecutionSimulator::execute_pending_at_open(const std::vector<Bar>& bars,
+                                                           const Timestamp& current_timestamp,
+                                                           const Portfolio& portfolio)
 {
     ExecutionBatch batch;
     std::vector<Order> remaining;
+    std::unordered_map<std::string, const Bar*> bars_by_symbol;
     double simulated_cash = portfolio.cash();
     std::unordered_map<std::string, double> simulated_position_delta;
 
+    for (const Bar& bar : bars) {
+        bars_by_symbol[bar.symbol] = &bar;
+    }
+
     for (const Order& order : pending_orders_) {
-        if (order.symbol != bar.symbol) {
+        if (order.submitted_at >= current_timestamp) {
             remaining.push_back(order);
             continue;
         }
 
+        const auto bar_it = bars_by_symbol.find(order.symbol);
+        if (bar_it == bars_by_symbol.end()) {
+            remaining.push_back(order);
+            continue;
+        }
+
+        const Bar& bar = *bar_it->second;
         const double price = fill_price(bar, order.side);
         const double commission = config_.commission_per_trade;
         const double quantity = order.quantity;
@@ -73,6 +87,11 @@ ExecutionBatch ExecutionSimulator::execute_pending_at_open(const Bar& bar, const
     return batch;
 }
 
+ExecutionBatch ExecutionSimulator::execute_pending_at_open(const Bar& bar, const Portfolio& portfolio)
+{
+    return execute_pending_at_open(std::vector<Bar>{bar}, bar.timestamp, portfolio);
+}
+
 std::size_t ExecutionSimulator::pending_order_count() const
 {
     return pending_orders_.size();
@@ -88,4 +107,3 @@ double ExecutionSimulator::fill_price(const Bar& bar, OrderSide side) const
 }
 
 } // namespace backtest
-

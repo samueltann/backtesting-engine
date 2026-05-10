@@ -23,6 +23,9 @@ public:
     explicit ExecutionSimulator(ExecutionConfig config);
 
     void submit_order(Order order);
+    ExecutionBatch execute_pending_at_open(const std::vector<Bar>& bars,
+                                           const Timestamp& current_timestamp,
+                                           const Portfolio& portfolio);
     ExecutionBatch execute_pending_at_open(const Bar& bar, const Portfolio& portfolio);
 
     [[nodiscard]] std::size_t pending_order_count() const;
@@ -35,4 +38,3 @@ private:
 };
 
 } // namespace backtest
-
